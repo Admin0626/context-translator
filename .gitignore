@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Editors
+.idea/
+.vscode/
+
+# Local settings and credentials
+.env
+.env.*
+config.json
+apps.json
+
+# Logs and temporary files
+*.log
+*.log.*
+logs/
+*.tmp
+*.temp
+*.swp
+*.bak
+*~
+tmp/
+temp/
+Thumbs.db
