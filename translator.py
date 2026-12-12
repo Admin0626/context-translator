@@ -126,6 +126,8 @@ async def parse_sse(lines: AsyncIterable[str]) -> AsyncIterator[str]:
         raise TranslationError("译文达到模型输出长度上限。")
     if finish_reason == "content_filter":
         raise TranslationError("译文因接口内容过滤而停止。")
+    if finish_reason != "stop":
+        raise TranslationError("接口未正常完成译文。")
     if not has_text:
         raise TranslationError("接口没有返回译文。")
 

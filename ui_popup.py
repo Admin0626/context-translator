@@ -329,6 +329,57 @@ class ScreenFrame:
     image: QImage
 
 
+_SCREEN_SIZE_TOLERANCE = 2
+
+
+def _device_name(name: str) -> str:
+    return "".join(name.casefold().split()).rstrip("\0").removeprefix("\\\\.\\")
+
+
+def match_screen_rects(screens: list[tuple[str, QRect, float]],
+                       monitors: dict[str, PixelRect]) -> list[PixelRect]:
+    """Return one physical rectangle per Qt screen, in Qt screen order."""
+    names = [name.casefold() for name, _, _ in screens]
+    available = {name.casefold(): rect for name, rect in monitors.items()}
+    matched = {}
+    for index, name in enumerate(names):
+        if name in available:
+            matched[index] = available.pop(name)
+
+    for index, name in enumerate(names):
+        if index in matched:
+            continue
+        normalized = _device_name(name)
+        device = next((key for key in available if _device_name(key) == normalized), None)
+        if device is not None:
+            matched[index] = available.pop(device)
+
+    estimates = []
+    for _, geometry, dpr in screens:
+        # Qt on Windows scales screen sizes but keeps the physical desktop origins.
+        left, top = geometry.x(), geometry.y()
+        estimates.append(PixelRect(left, top, left + round(geometry.width() * dpr),
+                                   top + round(geometry.height() * dpr)))
+
+    remaining = [index for index in range(len(screens)) if index not in matched]
+    if len(remaining) == len(available) == 1:
+        matched[remaining[0]] = next(iter(available.values()))
+    else:
+        candidates = []
+        for index in remaining:
+            estimate = estimates[index]
+            for device, rect in available.items():
+                if (abs(estimate.width - rect.width) <= _SCREEN_SIZE_TOLERANCE
+                        and abs(estimate.height - rect.height) <= _SCREEN_SIZE_TOLERANCE):
+                    distance = (estimate.left - rect.left) ** 2 + (estimate.top - rect.top) ** 2
+                    candidates.append((distance, index, device))
+        for _, index, device in sorted(candidates):
+            if index not in matched and device in available:
+                matched[index] = available.pop(device)
+
+    return [matched.get(index, estimate) for index, estimate in enumerate(estimates)]
+
+
 def encode_png(image: QImage) -> bytes:
     data = QByteArray()
     buffer = QBuffer(data)
@@ -429,13 +480,14 @@ class ScreenshotOverlay(QObject):
 
     def show(self) -> None:
         monitors = physical_monitors()
+        screens = QGuiApplication.screens()
+        rects = match_screen_rects([(screen.name(), screen.geometry(), screen.devicePixelRatio())
+                                    for screen in screens], monitors)
         screens_and_frames = []
-        for screen in QGuiApplication.screens():
-            rect = monitors.get(screen.name().casefold())
-            if not rect:
-                raise ValueError("Windows 和 Qt 的显示器配置不一致，请重试。")
+        for screen, rect in zip(screens, rects):
             image = screen.grabWindow(0).toImage()
-            if image.isNull() or abs(image.width() - rect.width) > 2 or abs(image.height() - rect.height) > 2:
+            if (image.isNull() or abs(image.width() - rect.width) > _SCREEN_SIZE_TOLERANCE
+                    or abs(image.height() - rect.height) > _SCREEN_SIZE_TOLERANCE):
                 raise ValueError("无法按物理分辨率抓取屏幕，请检查显示设置后重试。")
             image.setDevicePixelRatio(1)
             if image.size().width() != rect.width or image.size().height() != rect.height:

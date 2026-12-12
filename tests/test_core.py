@@ -7,22 +7,139 @@ from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import httpx
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QRect
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from config import AppRule, ConfigError, ConfigStore, Endpoint, Settings, match_rule, parse_rules
-from main import Controller, Trigger
+from cache import TranslationCache, translation_key
+from config import (AUTOSTART_KEY, AUTOSTART_NAME, AppRule, ConfigError, ConfigStore, Endpoint, Settings,
+                    autostart_enabled, match_rule, parse_rules, set_autostart, startup_command)
+from main import Controller, Trigger, main
 from translator import Context, TranslationError, build_request, parse_sse, stream_translation
-from ui_popup import ResultCard
-from win_context import Clipboard, PixelRect, Selection, SourceWindow, take_selection, uia_selection
+from ui_popup import ResultCard, match_screen_rects
+from win_context import Clipboard, PixelRect, Selection, SourceWindow, single_instance, take_selection, uia_selection
+
+
+@contextmanager
+def test_directory():
+    path = Path(tempfile.gettempdir()) / f"context-translator-test-{uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+class StartupTests(unittest.TestCase):
+    def test_startup_commands_quote_paths_and_hide_console(self):
+        with (patch("config.sys.executable", r"C:\Program Files\Context Translator\ContextTranslator.exe"),
+              patch("config.sys.frozen", True, create=True)):
+            self.assertEqual(r'"C:\Program Files\Context Translator\ContextTranslator.exe"', startup_command())
+        with (patch("config.sys.executable", r"C:\Source Folder\.venv\Scripts\python.exe"),
+              patch("config.sys.frozen", False, create=True)):
+            script = Path(__file__).resolve().parents[1] / "main.py"
+            self.assertEqual(r'"C:\Source Folder\.venv\Scripts\pythonw.exe"' + f' "{script}"', startup_command())
+
+    def test_autostart_reads_writes_and_removes_current_user_value(self):
+        with patch("config.winreg") as registry, patch("config.startup_command", return_value="command"):
+            registry.OpenKey.side_effect = FileNotFoundError
+            self.assertFalse(autostart_enabled())
+            set_autostart(False)
+            set_autostart(True)
+            registry.CreateKeyEx.assert_called_once_with(registry.HKEY_CURRENT_USER, AUTOSTART_KEY, 0,
+                                                         registry.KEY_SET_VALUE)
+            created = registry.CreateKeyEx.return_value.__enter__.return_value
+            registry.SetValueEx.assert_called_once_with(created, AUTOSTART_NAME, 0, registry.REG_SZ, "command")
+            registry.OpenKey.side_effect = None
+            registry.QueryValueEx.return_value = ("command", registry.REG_SZ)
+            self.assertTrue(autostart_enabled())
+            registry.OpenKey.assert_called_with(registry.HKEY_CURRENT_USER, AUTOSTART_KEY)
+            set_autostart(False)
+            registry.OpenKey.assert_called_with(registry.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, registry.KEY_SET_VALUE)
+            registry.DeleteValue.assert_called_once_with(registry.OpenKey.return_value.__enter__.return_value,
+                                                         AUTOSTART_NAME)
+
+    def test_native_mutex_rejects_duplicate_until_released(self):
+        name = rf"Local\ContextTranslator.Test.{uuid4()}"
+        with single_instance(name) as first:
+            self.assertTrue(first)
+            with single_instance(name) as duplicate:
+                self.assertFalse(duplicate)
+            with single_instance(name) as duplicate:
+                self.assertFalse(duplicate)
+        with single_instance(name) as restarted:
+            self.assertTrue(restarted)
+
+    def test_duplicate_startup_shows_notice_without_starting_controller(self):
+        with (patch("main.QApplication") as app, patch("main.tray_icon"),
+              patch("main.single_instance") as mutex,
+              patch("main.QMessageBox.information") as notice, patch("main.Controller") as controller):
+            mutex.return_value.__enter__.return_value = False
+            self.assertEqual(0, main())
+            notice.assert_called_once()
+            controller.assert_not_called()
+            app.return_value.exec.assert_not_called()
+
+
+class TranslationCacheTests(unittest.TestCase):
+    def test_key_isolates_apps_rules_endpoints_models_and_opted_in_titles(self):
+        endpoint = Endpoint("https://example.com/v1/", "model-a")
+        rule = AppRule("建模", {"Bevel": "倒角", "Mesh": "网格"})
+        context = Context(r"C:\Apps\Blender.EXE", "窗口 A", rule)
+        key = translation_key(endpoint, context, " Bevel \n")
+        equivalent = Context("blender.exe", "窗口 B", replace(rule, glossary={"Mesh": "网格", "Bevel": "倒角"}))
+        self.assertEqual(key, translation_key(Endpoint("https://example.com/v1/chat/completions", "model-a"),
+                                              equivalent, "Bevel"))
+        variants = (
+            (endpoint, replace(context, process="illustrator.exe")),
+            (endpoint, replace(context, rule=replace(rule, domain="平面设计"))),
+            (endpoint, replace(context, rule=replace(rule, glossary={"Bevel": "斜面"}))),
+            (replace(endpoint, model="model-b"), context),
+            (replace(endpoint, base_url="https://other.example/v1"), context),
+        )
+        for new_endpoint, new_context in variants:
+            with self.subTest(endpoint=new_endpoint, context=new_context):
+                self.assertNotEqual(key, translation_key(new_endpoint, new_context, "Bevel"))
+        opted_in = replace(context, rule=replace(rule, send_window_title=True))
+        self.assertNotEqual(translation_key(endpoint, opted_in, "Bevel"),
+                            translation_key(endpoint, replace(opted_in, title="窗口 B"), "Bevel"))
+
+    def test_persistence_lru_and_clear(self):
+        with test_directory() as directory:
+            path = directory / "cache.sqlite3"
+            cache = TranslationCache(path, limit=2)
+            cache.put("old", "旧")
+            cache.put("new", "新")
+            cache = TranslationCache(path, limit=2)
+            self.assertEqual("旧", cache.get("old"))
+            cache.put("third", "第三")
+            cache.put("blank", " ")
+            self.assertIsNone(cache.get("new"))
+            self.assertEqual("旧", cache.get("old"))
+            self.assertEqual("第三", cache.get("third"))
+            self.assertEqual(2, cache.count())
+            self.assertTrue(cache.clear())
+            self.assertEqual(0, cache.count())
+            self.assertIsNone(cache.get("old"))
+
+    def test_corrupt_database_degrades_without_raising(self):
+        with test_directory() as directory:
+            path = directory / "cache.sqlite3"
+            path.write_text("corrupt", encoding="utf-8")
+            cache = TranslationCache(path)
+            cache.put("key", "译文")
+            self.assertIsNone(cache.get("key"))
+            self.assertIsNone(cache.count())
+            self.assertFalse(cache.clear())
 
 
 class MemoryCredentials:
@@ -52,7 +169,7 @@ class ConfigTests(unittest.TestCase):
             parse_rules({"code.exe": {"send_window_title": "false"}})
 
     def test_settings_and_rule_round_trip_without_plaintext_credential(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with test_directory() as directory:
             store = ConfigStore(Path(directory), MemoryCredentials())
             self.assertEqual(Settings(), store.load())
             self.assertEqual({}, store.load_rules())
@@ -166,6 +283,51 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             endpoint = Endpoint("https://service.example/v1/", "mock-model")
             self.assertEqual(["完成"], [part async for part in
                                       stream_translation(client, endpoint, "fake-key", Context(), text="Done")])
+
+
+class ScreenMatchingTests(unittest.TestCase):
+    def test_normalizes_prefix_whitespace_and_trailing_null(self):
+        left = PixelRect(-1920, 0, 0, 1080)
+        right = PixelRect(0, 0, 1920, 1080)
+        monitors = {r"\\.\display1": left, r"\\.\display2": right}
+        screens = [
+            (" Display2 \0 ", QRect(-1920, 0, 1920, 1080), 1.0),
+            ("DISPLAY1", QRect(0, 0, 1920, 1080), 1.0),
+        ]
+        self.assertEqual([right, left], match_screen_rects(screens, monitors))
+
+    def test_exact_names_take_priority_over_normalized_names(self):
+        first = PixelRect(0, 0, 1920, 1080)
+        second = PixelRect(1920, 0, 3840, 1080)
+        monitors = {r"\\.\display1": first, "display1": second}
+        screens = [
+            (" Display1 ", QRect(1920, 0, 1920, 1080), 1.0),
+            ("DISPLAY1", QRect(0, 0, 1920, 1080), 1.0),
+        ]
+        self.assertEqual([first, second], match_screen_rects(screens, monitors))
+
+    def test_uses_physical_resolution_and_nearest_position_on_mixed_dpi(self):
+        left = PixelRect(-1920, -120, 0, 960)
+        primary = PixelRect(0, 0, 1920, 1080)
+        right = PixelRect(1920, 0, 4480, 1440)
+        monitors = {"display1": primary, "display2": right, "display3": left}
+        screens = [
+            ("Left display", QRect(-1919, -119, 1279, 720), 1.5),
+            ("Wide display", QRect(0, 0, 2048, 1152), 1.25),
+            ("Main display", QRect(4, 0, 1920, 1080), 1.0),
+        ]
+        self.assertEqual([left, right, primary], match_screen_rects(screens, monitors))
+
+    def test_pairs_the_only_remaining_monitor_even_if_size_changes(self):
+        native = PixelRect(-1920, 0, 0, 1080)
+        monitors = {"display1": native}
+        screens = [("Built-in panel", QRect(0, 0, 1024, 600), 1.5)]
+        self.assertEqual([native], match_screen_rects(screens, monitors))
+
+    def test_unmatched_screen_uses_qt_origin_and_dpr_scaled_size(self):
+        screens = [("Unknown panel", QRect(-1600, 30, 1280, 720), 1.25)]
+        monitors = {"display1": PixelRect(0, 0, 100, 100), "display2": PixelRect(100, 0, 200, 100)}
+        self.assertEqual([PixelRect(-1600, 30, 0, 930)], match_screen_rects(screens, monitors))
 
 
 class WindowsBoundaryTests(unittest.TestCase):
@@ -350,6 +512,7 @@ class TranslationCardTests(unittest.TestCase):
         self.controller._requests = {}
         self.controller._transient = None
         self.controller._test_request = None
+        self.controller._dialog = None
         self.controller._watch_keys = Mock()
         self.controller.settings = Settings()
         self.controller.store = Mock()
@@ -364,6 +527,62 @@ class TranslationCardTests(unittest.TestCase):
         state = self.controller._cards[card_id]
         self.addCleanup(state.card.close)
         return state
+
+    def test_cache_hit_is_synchronous_and_retry_replaces_translation(self):
+        controller = self.controller
+        endpoint = controller.store.resolve.return_value[0]
+        controller.settings = Settings(text=endpoint)
+        with test_directory() as directory:
+            controller.cache = TranslationCache(directory / "cache.sqlite3")
+            first = self.create_card(text=" Bevel ")
+            controller._stream_delta(first.active_request, "倒角")
+            controller._stream_finished(first.active_request, "")
+            controller.store.resolve.reset_mock()
+            hit = self.create_card(text="Bevel")
+            self.assertEqual("倒角", hit.card.output.toPlainText())
+            self.assertEqual("已命中本地缓存", hit.card.status.text())
+            self.assertIsNone(hit.active_request)
+            self.assertTrue(hit.card.copy_button.isEnabled())
+            self.assertTrue(hit.card.explanation_button.isEnabled())
+            self.assertEqual(1, controller.network.start.call_count)
+            controller.store.resolve.assert_not_called()
+            hit.card.pin_button.setChecked(True)
+            hit.card.explanation_button.click()
+            self.assertEqual("倒角", controller.network.start.call_args.kwargs["explanation_of"])
+            explanation = hit.active_request
+            controller._stream_delta(explanation, "按建模术语翻译。")
+            controller._stream_finished(explanation, "")
+
+            hit.card.retry_button.click()
+            self.assertTrue(hit.card.pinned)
+            self.assertTrue(controller.network.start.call_args.kwargs["retry"])
+            retry = hit.active_request
+            controller._stream_delta(retry, "斜切")
+            controller._stream_finished(retry, "")
+            self.assertEqual("斜切", self.create_card(text="Bevel").card.output.toPlainText())
+            self.assertEqual(1, controller.cache.count())
+            self.assertEqual(3, controller.network.start.call_count)
+
+    def test_only_completed_nonempty_text_translations_are_cached(self):
+        controller = self.controller
+        controller.settings = Settings(text=controller.store.resolve.return_value[0])
+        with test_directory() as directory:
+            controller.cache = TranslationCache(directory / "cache.sqlite3")
+            failed = self.create_card(text="Failed")
+            controller._stream_delta(failed.active_request, "部分译文")
+            controller._stream_finished(failed.active_request, "连接中断")
+            empty = self.create_card(text="Empty")
+            controller._stream_delta(empty.active_request, " ")
+            controller._stream_finished(empty.active_request, "")
+            cancelled = self.create_card(text="Cancelled")
+            request = cancelled.active_request
+            controller._stream_delta(request, "部分译文")
+            cancelled.card.close()
+            controller._stream_finished(request, "")
+            screen = self.create_card(image=QImage(6, 8, QImage.Format.Format_RGB32))
+            controller._stream_delta(screen.active_request, "截图译文")
+            controller._stream_finished(screen.active_request, "")
+            self.assertEqual(0, controller.cache.count())
 
     def test_retry_cancels_old_stream_and_explanation_leaves_translation_intact(self):
         controller = self.controller

@@ -4,7 +4,15 @@ Context Translator 是一个驻留在 Windows 系统托盘的翻译工具。它�
 
 ## 安装与启动
 
-项目在 Windows 和 Python 3.14 上验证。建议在项目目录的 PowerShell 中创建 `.venv`，并使用虚拟环境安装和运行。
+下载 Windows x64 便携包 `ContextTranslator-win64.zip`，解压整个压缩包，双击 `ContextTranslator\ContextTranslator.exe`。无需安装 Python。请将 EXE 和同目录的 `_internal` 文件夹一起保留。
+
+首次运行后，从系统托盘的「译」图标打开「设置」，填写 API 接口、模型和密钥。重复启动时，程序会提示已有实例运行。
+
+在「设置 → 常规」勾选「开机自启」后，程序会在当前 Windows 用户登录时启动，无需管理员权限。如果移动了程序目录，可从新位置打开程序，取消勾选再重新勾选以更新启动路径。
+
+### 从源码运行
+
+在 Windows 的项目目录打开 PowerShell，使用 Python 3.14 创建虚拟环境。
 
 ```powershell
 py -3.14 -m venv .venv
@@ -13,6 +21,17 @@ py -3.14 -m venv .venv
 ```
 
 `--settings` 会在启动时打开设置。日常使用可省略该参数，从系统托盘的「译」图标进入设置或退出。
+
+### 自行打包
+
+完成上面的虚拟环境和依赖安装后，在 Windows x64 上执行以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "pyinstaller>=6.17,<7"
+.\build.ps1
+```
+
+脚本生成 `dist\ContextTranslator\ContextTranslator.exe` 和可直接分发的 `dist\ContextTranslator-win64.zip`。
 
 ## 使用方式
 
@@ -30,6 +49,12 @@ py -3.14 -m venv .venv
 在「设置 → API 与模型」填写接口地址、模型名和 API 密钥，点击「保存 API 设置」。服务需要兼容 OpenAI Chat Completions 的流式响应。截图翻译需要支持图像输入的模型，可共用文本接口，也可配置独立的视觉接口和密钥。
 
 应用会把待译文字或框选的图像发送给所配置的服务，窗口标题默认留在本地。接口地址、模型和快捷键保存在 `%LOCALAPPDATA%\context-translator\config.json`。API 密钥由 Windows 凭据管理器的「Windows 凭据 → 普通凭据」保管，条目名以 `context-translator/` 开头。
+
+## 本地译文缓存
+
+成功完成的非空文本译文会保存到 `%LOCALAPPDATA%\context-translator\cache.sqlite3`。相同原文在同一软件、API 地址、模型和术语规则下可直接显示已保存的译文，无需再次请求接口。允许发送窗口标题的软件也按窗口标题区分缓存。
+
+「重新翻译」会请求接口，成功后覆盖对应译文。截图翻译和译法说明每次都请求接口。缓存最多保留 2000 条，优先淘汰最久未使用的条目。可在「设置 → 常规」查看当前缓存条数或清空译文缓存。
 
 ## 软件规则
 

@@ -5,6 +5,12 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
+# Windows package output
+/build/
+/dist/
+*.ico
+*.spec
+
 # Editors
 .idea/
 .vscode/

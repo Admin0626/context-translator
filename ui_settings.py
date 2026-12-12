@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFormLayout, QGroupBox, QHBox
                                QMenu, QPlainTextEdit, QPushButton, QSystemTrayIcon, QTabWidget,
                                QVBoxLayout, QWidget)
 
-from config import ConfigError, Endpoint, parse_rules
+from config import ConfigError, Endpoint, autostart_enabled, parse_rules, set_autostart
 from ui_popup import tray_icon
 
 
@@ -77,6 +77,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._api_tab(), "API 与模型")
         tabs.addTab(self._hotkeys_tab(), "快捷键")
         tabs.addTab(self._rules_tab(), "软件规则")
+        tabs.addTab(self._general_tab(), "常规")
         footer = QHBoxLayout()
         footer.addStretch()
         close = QPushButton("关闭")
@@ -90,6 +91,49 @@ class SettingsDialog(QDialog):
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
         return label
+
+    def _general_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.autostart = QCheckBox("开机自启")
+        self.autostart_status = self._label()
+        try:
+            self.autostart.setChecked(autostart_enabled())
+        except OSError:
+            self.autostart.setEnabled(False)
+            self.autostart_status.setText("无法读取开机自启设置。")
+        self.autostart.clicked.connect(self._change_autostart)
+        layout.addWidget(self.autostart)
+        layout.addWidget(self.autostart_status)
+
+        self.cache_count = self._label()
+        self.refresh_cache_count()
+        clear = QPushButton("清空译文缓存")
+        clear.clicked.connect(self._clear_cache)
+        self.cache_status = self._label()
+        layout.addWidget(self.cache_count)
+        layout.addWidget(clear)
+        layout.addWidget(self.cache_status)
+        layout.addStretch()
+        return tab
+
+    def _change_autostart(self, enabled: bool) -> None:
+        try:
+            set_autostart(enabled)
+        except OSError:
+            self.autostart.setChecked(not enabled)
+            self.autostart_status.setText("无法保存开机自启设置。")
+        else:
+            self.autostart_status.clear()
+
+    def refresh_cache_count(self) -> None:
+        count = self.controller.cache.count()
+        self.cache_count.setText(f"当前缓存条数  {count if count is not None else '暂不可用'}")
+
+    def _clear_cache(self) -> None:
+        cleared = self.controller.cache.clear()
+        self.refresh_cache_count()
+        self.cache_status.setText("译文缓存已清空。" if cleared else "暂时无法清空译文缓存。")
 
     def _api_tab(self) -> QWidget:
         tab = QWidget()

@@ -42,6 +42,7 @@ _open_process = _api(kernel32, "OpenProcess", wt.HANDLE, wt.DWORD, wt.BOOL, wt.D
 _process_name = _api(kernel32, "QueryFullProcessImageNameW", wt.BOOL,
                      wt.HANDLE, wt.DWORD, wt.LPWSTR, PDWORD)
 _close_handle = _api(kernel32, "CloseHandle", wt.BOOL, wt.HANDLE)
+_create_mutex = _api(kernel32, "CreateMutexW", wt.HANDLE, PVOID, wt.BOOL, wt.LPCWSTR)
 _open_token = _api(advapi32, "OpenProcessToken", wt.BOOL, wt.HANDLE, wt.DWORD, PHWND)
 _token_info = _api(advapi32, "GetTokenInformation", wt.BOOL, wt.HANDLE, ct.c_int,
                    PVOID, wt.DWORD, PDWORD)
@@ -52,6 +53,19 @@ system_metric = _api(user32, "GetSystemMetrics", ct.c_int, ct.c_int)
 _window_rect = _api(user32, "GetWindowRect", wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
 _set_thread_dpi = _api(user32, "SetThreadDpiAwarenessContext", PVOID, PVOID)
 _class_name = _api(user32, "GetClassNameW", ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
+
+
+@contextmanager
+def single_instance(name: str = r"Local\ContextTranslator.Singleton"):
+    ct.set_last_error(0)
+    handle = _create_mutex(None, False, name)
+    error = ct.get_last_error()
+    if not handle:
+        raise ct.WinError(error)
+    try:
+        yield error != 183  # ERROR_ALREADY_EXISTS
+    finally:
+        _close_handle(handle)
 
 
 @dataclass(frozen=True)

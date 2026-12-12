@@ -8,11 +8,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
+import winreg
 
 
 DEFAULT_HOTKEYS = {"text": "Alt+T", "screenshot": "Alt+Q", "toggle": "Alt+Shift+T"}
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "ContextTranslator"
 MANUAL_COPY_APPS = frozenset({
     "windowsterminal.exe", "windowsterminalpreview.exe", "cmd.exe", "conhost.exe",
     "openconsole.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
@@ -23,6 +27,35 @@ MANUAL_COPY_APPS = frozenset({
 
 class ConfigError(ValueError):
     pass
+
+
+def startup_command() -> str:
+    executable = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        return f'"{executable}"'
+    script = Path(__file__).resolve().with_name("main.py")
+    return f'"{executable.with_name("pythonw.exe")}" "{script}"'
+
+
+def autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_NAME)
+            return bool(value)
+    except FileNotFoundError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    if enabled:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, startup_command())
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, AUTOSTART_NAME)
+        except FileNotFoundError:
+            pass
 
 
 def process_key(value: str) -> str:

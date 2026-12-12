@@ -12,8 +12,9 @@ import time
 import httpx
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+from cache import TranslationCache, translation_key
 from config import ConfigError, ConfigStore, Settings, match_rule
 from hooks import InputEvents, NativeEvents, PointerEvent
 from translator import Context, TranslationError, stream_translation
@@ -22,7 +23,7 @@ from ui_popup import (InputCard, ResultCard, ScreenshotOverlay, SelectionIcon, c
 from ui_settings import SettingsDialog, Tray
 from win_context import (Clipboard, MAX_TEXT, Selection, SourceWindow, cursor_position,
                          double_click_time, foreground_window, get_foreground, is_taskbar,
-                         system_metric, take_selection)
+                         single_instance, system_metric, take_selection)
 
 
 class NetworkWorker(QObject):
@@ -100,6 +101,7 @@ class RunningRequest:
     state: CardState | None = None
     explanation: bool = False
     previous_text: str | None = None
+    cache_key: str | None = None
 
 
 class Controller(QObject):
@@ -109,6 +111,7 @@ class Controller(QObject):
         super().__init__()
         self.app = app
         self.store = store or ConfigStore()
+        self.cache = TranslationCache(self.store.directory / "cache.sqlite3")
         self.settings, self.rules = Settings(), {}
         self._config_loaded = False
         self._startup_messages = []
@@ -487,8 +490,24 @@ class Controller(QObject):
                             explanation_of: str | None = None) -> None:
         card = state.card
         explanation = explanation_of is not None
+        cache = getattr(self, "cache", None)
+        cacheable = (cache is not None and state.image is None and not explanation
+                     and bool(state.text and state.text.strip()))
+        cache_key = None
         try:
+            if cacheable and not retry:
+                lookup_key = translation_key(self.settings.text, state.context, state.text)
+                if translated := cache.get(lookup_key):
+                    self._cancel_card_request(state)
+                    state.explanation_complete = False
+                    card.begin_translation(False)
+                    card.append(translated)
+                    card.explanation_button.setEnabled(True)
+                    card.set_status("已命中本地缓存")
+                    return
             endpoint, key = self.store.resolve(self.settings, state.image is not None)
+            if cacheable:
+                cache_key = translation_key(endpoint, state.context, state.text)
         except (ConfigError, OSError) as error:
             card.set_status(f"{error}请从托盘打开设置。", explanation=explanation)
             return
@@ -503,7 +522,7 @@ class Controller(QObject):
         request_id = uuid4().hex
         future = self.network.start(request_id, endpoint, key, state.context, text=state.text, image=state.image,
                                     retry=retry, explanation_of=explanation_of)
-        self._requests[request_id] = RunningRequest(future, state, explanation, previous_text)
+        self._requests[request_id] = RunningRequest(future, state, explanation, previous_text, cache_key)
         state.active_request = request_id
 
     def _cancel_card_request(self, state: CardState) -> None:
@@ -563,6 +582,10 @@ class Controller(QObject):
             if error:
                 status = f"译文未完整返回。{error}" if translated.strip() else error
             else:
+                if request.cache_key and translated.strip():
+                    self.cache.put(request.cache_key, translated)
+                    if self._dialog:
+                        self._dialog.refresh_cache_count()
                 normalized = translated.split()
                 if state.text is not None and normalized == state.text.split():
                     status = "译文与原文相同。可查看译法说明。"
@@ -665,10 +688,18 @@ def main() -> int:
     app.setApplicationName("Context Translator")
     app.setWindowIcon(tray_icon())
     app.setQuitOnLastWindowClosed(False)
-    controller = Controller(app)
-    if "--settings" in sys.argv[1:]:
-        QTimer.singleShot(0, controller, controller.show_settings)
-    return app.exec()
+    try:
+        with single_instance() as acquired:
+            if not acquired:
+                QMessageBox.information(None, "上下文翻译", "上下文翻译已在运行，请从系统托盘打开。")
+                return 0
+            controller = Controller(app)
+            if "--settings" in sys.argv[1:]:
+                QTimer.singleShot(0, controller, controller.show_settings)
+            return app.exec()
+    except OSError as error:
+        QMessageBox.critical(None, "上下文翻译", f"程序启动失败。{error}")
+        return 1
 
 
 if __name__ == "__main__":
